@@ -74,6 +74,7 @@ def make_connect(script):
 def make_ws_client(monkeypatch, script):
     updates = []
     resyncs = []
+    tag_updates = []
 
     async def on_poll_update(poll_id):
         updates.append(poll_id)
@@ -81,14 +82,20 @@ def make_ws_client(monkeypatch, script):
     async def on_full_resync():
         resyncs.append(True)
 
-    client = PollWebSocketClient(None, on_poll_update, on_full_resync)
+    async def on_tag_update(tag_id):
+        tag_updates.append(tag_id)
+
+    client = PollWebSocketClient(
+        None, on_poll_update, on_full_resync, on_tag_update=on_tag_update
+    )
     fake_connect, calls = make_connect(script)
     monkeypatch.setattr(websockets, "connect", fake_connect)
     monkeypatch.setattr(poll_ws, "DEBOUNCE_SECONDS", 0.05)
+    monkeypatch.setattr(poll_ws, "TAG_DEBOUNCE_SECONDS", 0.05)
     monkeypatch.setattr(poll_ws, "DEBOUNCE_CHECK_INTERVAL", 0.01)
     monkeypatch.setattr(poll_ws, "RECONNECT_BACKOFF_INITIAL", 0.01)
     monkeypatch.setattr(poll_ws, "RECONNECT_BACKOFF_MAX", 0.02)
-    return client, updates, resyncs, calls
+    return client, updates, resyncs, calls, tag_updates
 
 
 async def wait_until(predicate, timeout=2.0):
@@ -108,7 +115,7 @@ async def run_and_stop(client):
 
 
 async def test_handshake_calls_full_resync(monkeypatch):
-    client, updates, resyncs, calls = make_ws_client(
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
         monkeypatch, [FakeWS([HELLO]), OSError("down")]
     )
     async for task in run_and_stop(client):
@@ -117,7 +124,7 @@ async def test_handshake_calls_full_resync(monkeypatch):
 
 
 async def test_same_poll_frames_within_window_debounce_to_one_update(monkeypatch):
-    client, updates, resyncs, calls = make_ws_client(
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
         monkeypatch, [FakeWS([HELLO, frame(42), frame(42)]), OSError("down")]
     )
     async for task in run_and_stop(client):
@@ -127,7 +134,7 @@ async def test_same_poll_frames_within_window_debounce_to_one_update(monkeypatch
 
 
 async def test_different_polls_each_get_their_own_update(monkeypatch):
-    client, updates, resyncs, calls = make_ws_client(
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
         monkeypatch, [FakeWS([HELLO, frame(42), frame(7)]), OSError("down")]
     )
     async for task in run_and_stop(client):
@@ -135,20 +142,78 @@ async def test_different_polls_each_get_their_own_update(monkeypatch):
         assert sorted(updates) == [7, 42]
 
 
-async def test_tags_table_frame_is_ignored(monkeypatch):
+async def test_tags_table_frame_triggers_tag_update(monkeypatch):
     tags_frame = json.dumps({"table": "tags", "operation": "update", "id": 9})
-    client, updates, resyncs, calls = make_ws_client(
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
         monkeypatch, [FakeWS([HELLO, tags_frame, frame(42)]), OSError("down")]
     )
     async for task in run_and_stop(client):
         await wait_until(lambda: len(updates) >= 1)
-        await asyncio.sleep(0.2)
+        await wait_until(lambda: len(tag_updates) >= 1)
         assert updates == [42]
+        assert tag_updates == [9]
+
+
+async def test_same_tag_frames_within_window_debounce_to_one_update(monkeypatch):
+    tags_a = json.dumps({"table": "tags", "operation": "update", "id": 9})
+    tags_b = json.dumps({"table": "tags", "operation": "create", "id": 9})
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
+        monkeypatch, [FakeWS([HELLO, tags_a, tags_b]), OSError("down")]
+    )
+    async for task in run_and_stop(client):
+        await wait_until(lambda: len(tag_updates) >= 1)
+        await asyncio.sleep(0.2)
+        assert tag_updates == [9]
+
+
+async def test_tags_frame_without_handler_is_ignored(monkeypatch):
+    async def noop(poll_id):
+        pass
+
+    async def resync():
+        pass
+
+    tags_frame = json.dumps({"table": "tags", "operation": "update", "id": 9})
+    client = PollWebSocketClient(None, noop, resync, on_tag_update=None)
+    fake_connect, calls = make_connect([FakeWS([HELLO, tags_frame]), OSError("down")])
+    monkeypatch.setattr(websockets, "connect", fake_connect)
+    async for task in run_and_stop(client):
+        await asyncio.sleep(0.2)
+        assert client._dirty_tags == {}
+
+
+async def test_tag_handler_exception_does_not_kill_debounce_loop(monkeypatch):
+    monkeypatch.setattr(poll_ws, "TAG_DEBOUNCE_SECONDS", 0.05)
+    monkeypatch.setattr(poll_ws, "DEBOUNCE_CHECK_INTERVAL", 0.02)
+
+    calls = []
+
+    async def flaky(tag_id) -> None:
+        calls.append(("boom", tag_id))
+        raise RuntimeError("tag handler exploded")
+
+    async def noop_poll(poll_id) -> None:
+        pass
+
+    client = PollWebSocketClient(None, noop_poll, None, on_tag_update=flaky)
+    task = asyncio.create_task(client._debounce_loop())
+
+    client._dirty_tags[9] = time.monotonic() - 1
+    try:
+        await wait_until(lambda: ("boom", 9) in calls)
+        assert 9 not in client._dirty_tags
+        assert not task.done()
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 async def test_votes_table_frame_still_triggers_poll_update(monkeypatch):
     votes_frame = json.dumps({"table": "votes", "operation": "update", "id": 42})
-    client, updates, resyncs, calls = make_ws_client(
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
         monkeypatch, [FakeWS([HELLO, votes_frame]), OSError("down")]
     )
     async for task in run_and_stop(client):
@@ -158,7 +223,7 @@ async def test_votes_table_frame_still_triggers_poll_update(monkeypatch):
 
 
 async def test_disconnect_then_reconnect_resyncs_again(monkeypatch):
-    client, updates, resyncs, calls = make_ws_client(
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
         monkeypatch,
         [OSError("boom"), FakeWS([HELLO]), OSError("down"), FakeWS([HELLO]), OSError("down")],
     )
@@ -168,7 +233,7 @@ async def test_disconnect_then_reconnect_resyncs_again(monkeypatch):
 
 
 async def test_resync_failure_grows_backoff_and_success_resets_it(monkeypatch):
-    client, updates, resyncs, calls = make_ws_client(
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
         monkeypatch, [FakeWS([HELLO]), FakeWS([HELLO]), OSError("down")]
     )
     monkeypatch.setattr(poll_ws, "RECONNECT_BACKOFF_INITIAL", 0.08)
@@ -204,7 +269,7 @@ async def test_resync_failure_grows_backoff_and_success_resets_it(monkeypatch):
 
 async def test_malformed_frame_is_discarded_and_connection_survives(monkeypatch):
     ws = HeldOpenWS([HELLO, "not json{{", '{"table": "polls"}', frame(42)])
-    client, updates, resyncs, calls = make_ws_client(
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
         monkeypatch, [ws, OSError("down")]
     )
     task = asyncio.create_task(client.start("ws://test", "test-token"))
@@ -218,7 +283,7 @@ async def test_malformed_frame_is_discarded_and_connection_survives(monkeypatch)
 
 
 async def test_stop_cancels_debounce_loop_and_exits_start(monkeypatch):
-    client, updates, resyncs, calls = make_ws_client(
+    client, updates, resyncs, calls, tag_updates = make_ws_client(
         monkeypatch, [FakeWS([HELLO]), OSError("down")]
     )
     task = asyncio.create_task(client.start("ws://test", "test-token"))
