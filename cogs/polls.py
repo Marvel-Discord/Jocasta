@@ -211,6 +211,7 @@ class PollsCog(commands.Cog, name="Polls"):
             self.bot.polls_api,
             on_poll_update=self.handle_poll_event,
             on_full_resync=self.resync_from_api,
+            on_tag_update=self.handle_tag_event,
         )
         self.poll_ws_task = self.bot.loop.create_task(
             self.poll_ws_client.start(
@@ -1262,6 +1263,42 @@ class PollsCog(commands.Cog, name="Polls"):
             logger.opt(exception=True).warning(
                 "resync failed - will retry on next ws reconnect"
             )
+
+    async def handle_tag_event(self, tag_id: int):
+        """Tag create/update from the API: drop the tag caches, then
+        re-render the tag's live polls so embeds reflect the new tag
+        settings (mirrors the /pollsadmin sync update-msg path).
+
+        The frame carries no payload — the API is the truth, so the tag
+        and its polls are re-fetched. Foreign-guild tags are ignored,
+        matching handle_poll_event's guard. Ended non-persistent polls
+        keep their historical embeds.
+        """
+        try:
+            await self.bot.wait_until_ready()
+            self._tag_cache.clear()
+            tag = await self.fetch_tag(tag_id)
+            if tag is None:
+                logger.debug("tag {} no longer exists", tag_id)
+                return
+            if tag["guild_id"] != self.polls_guild_id():
+                logger.debug(
+                    "skipping tag {} from foreign guild {}", tag_id, tag["guild_id"]
+                )
+                return
+            polls = await self.fetch_all_polls(show_unpublished=False)
+            matching = [
+                p
+                for p in polls
+                if p["tag"] == tag_id and (p["active"] or p["persistent"])
+            ]
+            matching.sort(key=lambda x: discord.utils.utcnow() - x["start_time"])
+            matching.sort(key=lambda x: not x["active"])
+            for poll in matching:
+                await self.do_update_poll_message(poll, force=True)
+            logger.debug("re-rendered {} polls for tag {}", len(matching), tag_id)
+        except Exception:
+            logger.exception("error handling tag event {}", tag_id)
 
     async def _get_end_watermark(self) -> _dt.datetime:
         """Lower bound for missed-end reconciliation. Persisted in Redis
