@@ -27,6 +27,7 @@ class Jocasta(commands.Bot):
             # 'cogs.betatesting'
             "cogs.akihirocorrection",
             "cogs.birthday",
+            "cogs.selfroles",
         ]
 
         for extension in initial_extensions:
