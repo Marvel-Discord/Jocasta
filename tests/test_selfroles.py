@@ -3,7 +3,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 
-from cogs.selfroles import SELF_ROLE_BUTTONS, SelfRoleView
+from cogs.selfroles import SELF_ROLE_BUTTONS, SelfRoleView, SelfRolesCog
+from tests.conftest import unwrap_command
 
 GIVEAWAYS_ROLE_ID = 1584767371355234344
 
@@ -126,3 +127,72 @@ async def test_button_reports_missing_role():
 
     interaction.user.add_roles.assert_not_awaited()
     assert sent_text(interaction) == "Cannot access role in this server!"
+
+
+def make_cog_bot(mock_bot, guild):
+    mock_bot.wait_until_ready = AsyncMock()
+    mock_bot.get_guild = MagicMock(return_value=guild)
+    mock_bot.add_view = MagicMock()
+    return mock_bot
+
+
+async def test_on_startup_registers_view_for_existing_role(mock_bot):
+    guild = MagicMock()
+    guild.get_role.return_value = make_role()
+    make_cog_bot(mock_bot, guild)
+    cog = SelfRolesCog(mock_bot)
+
+    await cog.on_startup()
+
+    mock_bot.add_view.assert_called_once()
+    view = mock_bot.add_view.call_args.args[0]
+    assert isinstance(view, SelfRoleView)
+    assert {c.custom_id for c in view.children} == {
+        f"selfrole-enable-{GIVEAWAYS_ROLE_ID}",
+        f"selfrole-disable-{GIVEAWAYS_ROLE_ID}",
+    }
+
+
+async def test_on_startup_skips_missing_role_silently(mock_bot):
+    guild = MagicMock()
+    guild.get_role.return_value = None
+    make_cog_bot(mock_bot, guild)
+    cog = SelfRolesCog(mock_bot)
+
+    await cog.on_startup()
+
+    mock_bot.add_view.assert_not_called()
+
+
+def make_post_interaction():
+    interaction = MagicMock()
+    interaction.channel.send = AsyncMock()
+    interaction.response.send_message = AsyncMock()
+    return interaction
+
+
+async def test_selfrolespost_rejects_unconfigured_role(mock_bot):
+    cog = SelfRolesCog(mock_bot)
+    unwrap_command(cog, "selfrolespost")
+    interaction = make_post_interaction()
+    role = make_role(role_id=999)
+
+    await cog.selfrolespost(interaction, role, "pick me")
+
+    interaction.channel.send.assert_not_awaited()
+    assert "not configured" in sent_text(interaction)
+
+
+async def test_selfrolespost_posts_view_for_configured_role(mock_bot):
+    cog = SelfRolesCog(mock_bot)
+    unwrap_command(cog, "selfrolespost")
+    interaction = make_post_interaction()
+    role = make_role()
+
+    await cog.selfrolespost(interaction, role, "Want giveaway pings?")
+
+    interaction.channel.send.assert_awaited_once()
+    call = interaction.channel.send.await_args
+    assert call.args == ("Want giveaway pings?",)
+    assert isinstance(call.kwargs["view"], SelfRoleView)
+    assert sent_text(interaction) == "Sent!"

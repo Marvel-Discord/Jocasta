@@ -1,4 +1,8 @@
 import discord
+from discord import app_commands
+from discord.ext import commands
+
+from config import homeserver
 
 SELF_ROLE_BUTTONS = [
     {
@@ -64,3 +68,61 @@ class SelfRoleView(discord.ui.View):
             await interaction.response.send_message(
                 f"**Removed** the {role.mention} role", ephemeral=True
             )
+
+
+class SelfRolesCog(commands.Cog, name="SelfRoles"):
+    """Self-assignable role buttons, configured via SELF_ROLE_BUTTONS."""
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.bot.loop.create_task(self.on_startup())
+
+    selfroles_group = app_commands.Group(
+        name="selfroles",
+        description="Self-assignable role button commands",
+        guild_ids=[homeserver],
+    )
+
+    async def on_startup(self):
+        await self.bot.wait_until_ready()
+        guild = self.bot.get_guild(homeserver)
+        if guild is None:
+            return
+        for config in SELF_ROLE_BUTTONS:
+            role = guild.get_role(config["role_id"])
+            if role is None:
+                continue
+            self.bot.add_view(
+                SelfRoleView(
+                    config["role_id"],
+                    config["enable_label"],
+                    config["disable_label"],
+                )
+            )
+
+    @selfroles_group.command(name="post")
+    @app_commands.describe(
+        role="The self-assignable role to offer buttons for",
+        message="Message to send above the buttons.",
+    )
+    @app_commands.checks.has_permissions(manage_roles=True)
+    async def selfrolespost(
+        self, interaction: discord.Interaction, role: discord.Role, message: str
+    ):
+        """Posts a message with the role's enable/disable buttons."""
+        config = next(
+            (c for c in SELF_ROLE_BUTTONS if c["role_id"] == role.id), None
+        )
+        if config is None:
+            return await interaction.response.send_message(
+                "That role is not configured for self-assign buttons!", ephemeral=True
+            )
+        view = SelfRoleView(
+            config["role_id"], config["enable_label"], config["disable_label"]
+        )
+        await interaction.channel.send(message, view=view)
+        await interaction.response.send_message("Sent!", ephemeral=True)
+
+
+async def setup(bot):
+    await bot.add_cog(SelfRolesCog(bot))
