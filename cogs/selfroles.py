@@ -103,11 +103,11 @@ class SelfRolesCog(commands.Cog, name="SelfRoles"):
     @selfroles_group.command(name="post")
     @app_commands.describe(
         role="The self-assignable role to offer buttons for",
-        message="Message to send above the buttons.",
+        message="Optional message to send above the buttons.",
     )
     @app_commands.checks.has_permissions(manage_roles=True)
     async def selfrolespost(
-        self, interaction: discord.Interaction, role: discord.Role, message: str
+        self, interaction: discord.Interaction, role: discord.Role, message: str | None = None
     ):
         """Posts a message with the role's enable/disable buttons."""
         config = next(

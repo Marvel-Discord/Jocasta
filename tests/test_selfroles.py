@@ -196,3 +196,18 @@ async def test_selfrolespost_posts_view_for_configured_role(mock_bot):
     assert call.args == ("Want giveaway pings?",)
     assert isinstance(call.kwargs["view"], SelfRoleView)
     assert sent_text(interaction) == "Sent!"
+
+
+async def test_selfrolespost_without_message_sends_buttons_only(mock_bot):
+    cog = SelfRolesCog(mock_bot)
+    unwrap_command(cog, "selfrolespost")
+    interaction = make_post_interaction()
+    role = make_role()
+
+    await cog.selfrolespost(interaction, role)
+
+    interaction.channel.send.assert_awaited_once()
+    call = interaction.channel.send.await_args
+    assert call.args == (None,)
+    assert isinstance(call.kwargs["view"], SelfRoleView)
+    assert sent_text(interaction) == "Sent!"
